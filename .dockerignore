@@ -1,0 +1,13 @@
+.git
+.venv
+__pycache__
+*.pyc
+*.mov
+*.mp4
+*.pdf
+*.docx
+*.html
+*.zip
+*.csv
+*.xlsx
+.DS_Store
