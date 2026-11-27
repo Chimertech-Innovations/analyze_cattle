@@ -562,20 +562,20 @@ async def analyze_cattle(
         ]
         response["suggested_products"] = [
             {
-                "product_id": "PROD-NUTRA-BOOST-500",
-                "name": "NutraKine Milk & Condition Booster 500g",
+                "product_id": "VDS1-503-A01-500G",
+                "name": "NutraKine Gain 500 g",
                 "price_inr": 510,
-                "original_price_inr": 760,
-                "discount_pct": "33% OFF",
-                "image_url": "https://chimertech.shop/cdn/nutrakine_milk_booster.png"
+                "original_price_inr": 549,
+                "discount_pct": "7% OFF",
+                "image_url": "https://drive.google.com/file/d/12hFHaVf2up9xw5jl0h3e7k3skIV5FQAy/view?usp=drive_link"
             },
             {
-                "product_id": "PROD-MINERAL-CHELATED-1KG",
-                "name": "Chelated Bio-Mineral Mix 1kg",
-                "price_inr": 330,
-                "original_price_inr": 495,
-                "discount_pct": "33% OFF",
-                "image_url": "https://chimertech.shop/cdn/chelated_minerals.png"
+                "product_id": "VDS1-505-A01-005L",
+                "name": "NutraKine Calcdex 1L",
+                "price_inr": 599,
+                "original_price_inr": 699,
+                "discount_pct": "14% OFF",
+                "image_url": "https://drive.google.com/file/d/1sGqHXruSdTwQIb_QP_zrvuxW0MdF041z/view?usp=drive_link"
             }
         ]
     else:
@@ -587,20 +587,20 @@ async def analyze_cattle(
         ]
         response["suggested_products"] = [
             {
-                "product_id": "PROD-NUTRA-BOOST-500",
-                "name": "NutraKine Milk Booster 500g",
+                "product_id": "VDS1-502-A01-500G",
+                "name": "NutraKine Milk Booster 500 g",
                 "price_inr": 510,
-                "original_price_inr": 760,
-                "discount_pct": "33% OFF",
-                "image_url": "https://chimertech.shop/cdn/nutrakine_milk_booster.png"
+                "original_price_inr": 549,
+                "discount_pct": "7% OFF",
+                "image_url": "https://drive.google.com/file/d/1OqZ9--aKTD7cNIVAzlE6Ao-lA0ZFGZf2/view?usp=drive_link"
             },
             {
-                "product_id": "PROD-MINERAL-DAILY-1KG",
-                "name": "PashuX Chelated Mineral Forte 1kg",
-                "price_inr": 330,
-                "original_price_inr": 495,
-                "discount_pct": "33% OFF",
-                "image_url": "https://chimertech.shop/cdn/chelated_minerals.png"
+                "product_id": "VDS1-507-A01-300G",
+                "name": "NutraKine Phos+ 300 g",
+                "price_inr": 249,
+                "original_price_inr": 299,
+                "discount_pct": "17% OFF",
+                "image_url": "https://drive.google.com/file/d/1CNUGdonlPtpx8Vq6t76z_ACCck_Bs73b/view?usp=drive_link"
             }
         ]
 
