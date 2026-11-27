@@ -24,6 +24,20 @@ app = FastAPI(
     description="Unified API combining BCS, Mastitis, Disease (FMD/LSD), and Breed Classification with Viewpoint Routing"
 )
 
+from fastapi.responses import JSONResponse
+import traceback
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request, exc):
+    return JSONResponse(
+        status_code=500,
+        content={
+            "status": "error",
+            "message": str(exc),
+            "traceback": traceback.format_exc()
+        }
+    )
+
 # ====================================================================
 # 1. OPTIMIZED ONNX RUNTIME ENGINE (<100ms INFERENCE TARGET)
 # ====================================================================
