@@ -8,6 +8,7 @@ from fastapi import FastAPI, File, UploadFile, Form, Query, BackgroundTasks
 import numpy as np
 from PIL import Image
 import onnxruntime as ort
+from bcs_scale_mapping import convert_bcs_scales
 
 # Optional Supabase Integration (graceful fallback if keys not provided)
 try:
@@ -107,6 +108,7 @@ def load_all_models():
     print("      PashuX AI: Loading Optimized ONNX Models", flush=True)
     print("=======================================================", flush=True)
     model_patterns = [
+        ("detector", "*detector*.onnx"),
         ("bcs", "*bcs*.onnx"),
         ("mastitis", "*mastitis*.onnx"),
         ("disease", "*disease*.onnx"),
@@ -143,8 +145,118 @@ def preprocess_disease(image_bytes: bytes) -> np.ndarray:
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((300, 300))
     return np.expand_dims(np.asarray(img, dtype=np.float32), axis=0) # [1, 300, 300, 3]
 
+
+# COCO labels used by YOLO11n cattle detector (class 19 = cow)
+COCO_COW_CLASS_ID = 19
+COCO_LABELS = {
+    0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck",
+    14: "bird", 15: "cat", 16: "dog", 17: "horse", 18: "sheep", 19: "cow",
+    20: "elephant", 21: "bear", 22: "zebra", 23: "giraffe",
+}
+
+
+def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float = 0.45) -> List[int]:
+    """Fast pure-NumPy Non-Maximum Suppression for [x1, y1, x2, y2] boxes."""
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: List[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        iou = inter / np.maximum(areas[i] + areas[order[1:]] - inter, 1e-6)
+        order = order[1:][iou <= iou_threshold]
+    return keep
+
+
+def detect_cattle(image_bytes: bytes, cow_conf: float = 0.30, other_conf: float = 0.45) -> Dict[str, Any]:
+    """
+    Fast YOLO11n ONNX cattle presence & count gate (~18ms CPU).
+    Returns cattle_count, max cow confidence, normalized boxes, and any non-cattle objects detected.
+    """
+    if "detector" not in sessions:
+        return {"enabled": False, "cattle_count": 1, "confidence": 1.0, "other_objects": []}
+
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    orig_w, orig_h = img.size
+    inp_shape = sessions["detector"].get_inputs()[0].shape
+    target = int(inp_shape[2]) if len(inp_shape) > 2 and isinstance(inp_shape[2], int) else 416
+
+    # Aspect-ratio preserving letterbox resize
+    scale = min(target / orig_w, target / orig_h)
+    new_w, new_h = int(round(orig_w * scale)), int(round(orig_h * scale))
+    resized = img.resize((new_w, new_h), Image.BILINEAR)
+    canvas = Image.new("RGB", (target, target), (114, 114, 114))
+    pad_x, pad_y = (target - new_w) // 2, (target - new_h) // 2
+    canvas.paste(resized, (pad_x, pad_y))
+
+    tensor = np.asarray(canvas, dtype=np.float32) / 255.0
+    tensor = np.expand_dims(np.transpose(tensor, (2, 0, 1)), axis=0)
+
+    out = sessions["detector"].run(
+        None, {sessions["detector"].get_inputs()[0].name: tensor}
+    )[0]
+    preds = out[0].T  # [N, 84] -> cx, cy, w, h, 80 class probs
+    class_scores = preds[:, 4:]
+    class_ids = np.argmax(class_scores, axis=1)
+    confidences = class_scores[np.arange(len(preds)), class_ids]
+
+    # Convert cx, cy, w, h -> x1, y1, x2, y2 in letterbox coords
+    cx, cy, bw, bh = preds[:, 0], preds[:, 1], preds[:, 2], preds[:, 3]
+    all_boxes = np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], axis=1)
+
+    # 1. Cattle (COCO class 19: cow)
+    cow_mask = (class_ids == COCO_COW_CLASS_ID) & (confidences >= cow_conf)
+    cow_boxes = all_boxes[cow_mask]
+    cow_scores = confidences[cow_mask]
+    keep_cows = _nms_boxes(cow_boxes, cow_scores, iou_threshold=0.45)
+
+    # Filter out negligible noise boxes (< 0.5% of content area)
+    min_area = 0.005 * (new_w * new_h)
+    valid_cows = []
+    for idx in keep_cows:
+        b = cow_boxes[idx]
+        x1 = max(0.0, (b[0] - pad_x) / scale)
+        y1 = max(0.0, (b[1] - pad_y) / scale)
+        x2 = min(float(orig_w), (b[2] - pad_x) / scale)
+        y2 = min(float(orig_h), (b[3] - pad_y) / scale)
+        if ((x2 - x1) * (y2 - y1)) * (scale * scale) >= min_area:
+            valid_cows.append({
+                "confidence": round(float(cow_scores[idx]), 4),
+                "bbox": [round(x1), round(y1), round(x2), round(y2)],
+            })
+
+    # 2. Other prominent non-cattle objects (for helpful rejection messages, e.g. "person")
+    other_labels: List[str] = []
+    if len(valid_cows) == 0:
+        other_mask = (class_ids != COCO_COW_CLASS_ID) & (confidences >= other_conf)
+        other_boxes = all_boxes[other_mask]
+        other_scores = confidences[other_mask]
+        other_cids = class_ids[other_mask]
+        for idx in _nms_boxes(other_boxes, other_scores, iou_threshold=0.45):
+            label = COCO_LABELS.get(int(other_cids[idx]), "non-cattle object")
+            if label not in other_labels:
+                other_labels.append(label)
+
+    return {
+        "enabled": True,
+        "cattle_count": len(valid_cows),
+        "confidence": max((c["confidence"] for c in valid_cows), default=0.0),
+        "detections": valid_cows,
+        "other_objects": other_labels,
+    }
+
 def get_bcs_status(bcs_score: float):
-    if bcs_score < 3.0:
+    if bcs_score < 2.5:
         condition_status = "thin"
     elif bcs_score <= 3.75:
         condition_status = "ideal"
@@ -356,6 +468,58 @@ async def analyze_cattle(
     else:
         nait_tag = f"982 000{db_cattle_id:09d}"
 
+    # -------------------------------------------------------------
+    # 0. CATTLE PRESENCE & COUNT VALIDATION GATE (~18ms ONNX)
+    # -------------------------------------------------------------
+    det = detect_cattle(contents)
+    cattle_count = det["cattle_count"]
+
+    if det["enabled"] and cattle_count == 0:
+        other_objs = det["other_objects"]
+        detail = f" (detected: {', '.join(other_objs)})" if other_objs else ""
+        return {
+            "status": "rejected",
+            "valid_cattle_image": False,
+            "error_code": "NO_CATTLE_DETECTED",
+            "message": f"No cattle detected in the uploaded image{detail}. Please upload a clear image of a single cattle.",
+            "cattle_id": cattle_id,
+            "nait_rfid_tag": nait_tag,
+            "jurisdiction": jurisdiction.upper(),
+            "farm_id": farm_id,
+            "scan_type": scan_type_clean,
+            "cattle_detection": {
+                "cattle_detected": False,
+                "cattle_count": 0,
+                "confidence": 0.0,
+                "other_objects_detected": other_objs,
+            },
+            "predictions": {},
+            "ration_trigger": None,
+            "latency_ms": round((time.time() - start) * 1000, 2),
+        }
+
+    if det["enabled"] and cattle_count > 1:
+        return {
+            "status": "rejected",
+            "valid_cattle_image": False,
+            "error_code": "MULTIPLE_CATTLE_DETECTED",
+            "message": f"Multiple cattle detected ({cattle_count} cattle found). Please upload an image containing only one cattle.",
+            "cattle_id": cattle_id,
+            "nait_rfid_tag": nait_tag,
+            "jurisdiction": jurisdiction.upper(),
+            "farm_id": farm_id,
+            "scan_type": scan_type_clean,
+            "cattle_detection": {
+                "cattle_detected": True,
+                "cattle_count": cattle_count,
+                "confidence": det["confidence"],
+                "detections": det["detections"],
+            },
+            "predictions": {},
+            "ration_trigger": None,
+            "latency_ms": round((time.time() - start) * 1000, 2),
+        }
+
     response: Dict[str, Any] = {
         "status": "success",
         "cattle_id": cattle_id,
@@ -363,6 +527,11 @@ async def analyze_cattle(
         "jurisdiction": jurisdiction.upper(),
         "farm_id": farm_id,
         "scan_type": scan_type_clean,
+        "cattle_detection": {
+            "cattle_detected": True,
+            "cattle_count": cattle_count,
+            "confidence": det["confidence"],
+        },
         "predictions": {},
         "ration_trigger": None
     }
@@ -639,20 +808,26 @@ async def analyze_cattle(
             }
         ]
 
-    # DairyNZ 1-10 BCS Harmonization & Statutory Welfare Compliance
-    # Macdonald et al. 2008 & Roche et al. 2004 standard
-    dairynz_bcs = round(float(1.0 + (current_bcs - 1.0) * 2.25), 1)
-    dairynz_bcs = max(1.0, min(10.0, dairynz_bcs))
+    # DairyNZ 1-10 & Dairy Australia 1-8 BCS Harmonization & Statutory Welfare Compliance
+    # Roche et al. (2004) regression standard via bcs_scale_mapping
+    bcs_scales = convert_bcs_scales(current_bcs)
+    dairynz_bcs = bcs_scales["dairynz"]["display"]
+    dairy_australia_bcs = bcs_scales["dairy_australia_earle"]["display"]
     is_statutory_breach = bool(dairynz_bcs < 3.0)
 
     if "bcs" in response.get("predictions", {}):
+        response["predictions"]["bcs"]["bcs_scales"] = bcs_scales
         response["predictions"]["bcs"]["dairynz_bcs"] = dairynz_bcs
+        response["predictions"]["bcs"]["dairy_australia_bcs"] = dairy_australia_bcs
         response["predictions"]["bcs"]["statutory_welfare_alert"] = is_statutory_breach
 
     response["welfare_compliance"] = {
         "jurisdiction": "NZ_AUS",
         "dairynz_bcs": dairynz_bcs,
-        "scale_standard": "DairyNZ 1-10 (Macdonald / Roche standard)",
+        "dairy_australia_bcs": dairy_australia_bcs,
+        "scale_standard": "DairyNZ 1-10 / Dairy Australia 1-8 (Roche et al., 2004)",
+        "mapping_version": bcs_scales["mapping_version"],
+        "source": bcs_scales["source"],
         "statutory_welfare_breach": is_statutory_breach,
         "alert_status": "CRITICAL: STATUTORY WELFARE BREACH (<3.0 BCS)" if is_statutory_breach else "COMPLIANT",
         "governing_law": "NZ Animal Welfare (Dairy Cattle) Code of Welfare 2019 / Animal Welfare Act 1999",
