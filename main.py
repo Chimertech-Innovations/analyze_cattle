@@ -1,12 +1,14 @@
+import gc
 import io
 import os
 import json
 import time
 import glob
-from typing import Optional, List, Dict, Any
+import threading
+from typing import Optional, List, Dict, Any, Union
 from fastapi import FastAPI, File, UploadFile, Form, Query, BackgroundTasks
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import onnxruntime as ort
 from bcs_scale_mapping import convert_bcs_scales
 
@@ -40,16 +42,45 @@ async def global_exception_handler(request, exc):
     )
 
 # ====================================================================
-# 1. OPTIMIZED ONNX RUNTIME ENGINE (<100ms INFERENCE TARGET)
+# 1. OPTIMIZED ONNX RUNTIME ENGINE (MEMORY-SAFE FOR 512MB RENDER + FAST CPU)
 # ====================================================================
+IS_RENDER = bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"))
+ORT_THREADS = int(os.getenv("ORT_THREADS", "2" if IS_RENDER else str(min(os.cpu_count() or 2, 4))))
+
 ort_options = ort.SessionOptions()
-ort_options.execution_mode = ort.ExecutionMode.ORT_PARALLEL
-ort_options.intra_op_num_threads = 4
-ort_options.inter_op_num_threads = 2
-ort_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+ort_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+ort_options.intra_op_num_threads = ORT_THREADS
+ort_options.inter_op_num_threads = 1
+ort_options.enable_cpu_mem_arena = False
+ort_options.enable_mem_pattern = False
+ort_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
 
 providers = ["CPUExecutionProvider"]
 sessions: Dict[str, ort.InferenceSession] = {}
+model_paths: Dict[str, str] = {}
+_session_lock = threading.Lock()
+# Mutually exclusive 111MB ConvNeXt models: keep only one resident to stay <300MB RAM
+_HEAVY_SWAP_PAIR = {"bcs": "mastitis", "mastitis": "bcs"}
+
+
+def get_session(key: str) -> Optional[ort.InferenceSession]:
+    """Thread-safe lazy loader with bounded RAM (evicts mutually exclusive heavy ConvNeXt model)."""
+    if key in sessions:
+        return sessions[key]
+    model_path = model_paths.get(key)
+    if not model_path:
+        return None
+    with _session_lock:
+        if key in sessions:
+            return sessions[key]
+        swap_key = _HEAVY_SWAP_PAIR.get(key)
+        if swap_key and swap_key in sessions:
+            del sessions[swap_key]
+            gc.collect()
+        t0 = time.time()
+        sessions[key] = ort.InferenceSession(model_path, ort_options, providers=providers)
+        print(f"✓ [LAZY-LOADED] {key.upper():<10} -> {model_path} ({round((time.time()-t0)*1000)}ms)", flush=True)
+        return sessions[key]
 
 # ====================================================================
 # 2. COMPREHENSIVE 125-BREED TAXONOMY (NBAGR + GLOBAL DAIRY BREEDS)
@@ -91,7 +122,13 @@ for candidate in ["classes.json", os.path.join("models", "classes.json"), "../cl
 if os.path.exists(CLASSES_PATH):
     try:
         with open(CLASSES_PATH, "r") as f:
-            CLASS_NAMES = json.load(f)
+            raw_classes = json.load(f)
+        if isinstance(raw_classes, dict) and isinstance(raw_classes.get("classes"), list):
+            CLASS_NAMES = raw_classes["classes"]
+        elif isinstance(raw_classes, list):
+            CLASS_NAMES = raw_classes
+        else:
+            CLASS_NAMES = DEFAULT_125_BREEDS
         print(f"✓ [BREED TAXONOMY] Loaded {len(CLASS_NAMES)} breeds from '{CLASSES_PATH}'", flush=True)
     except Exception as e:
         print(f"⚠ [BREED TAXONOMY] Failed reading {CLASSES_PATH} ({e}), using default 125 breeds", flush=True)
@@ -103,9 +140,9 @@ else:
 
 @app.on_event("startup")
 def load_all_models():
-    """Scans and loads all ONNX models with parallel execution and thread optimization."""
+    """Discovers all ONNX models and preloads detector for fast startup and <300MB RAM."""
     print("\n=======================================================", flush=True)
-    print("      PashuX AI: Loading Optimized ONNX Models", flush=True)
+    print(f"   PashuX AI: ONNX Engine (threads={ORT_THREADS}, render={IS_RENDER})", flush=True)
     print("=======================================================", flush=True)
     model_patterns = [
         ("detector", "*detector*.onnx"),
@@ -121,28 +158,46 @@ def load_all_models():
 
         if matches:
             model_path = matches[0]
-            sessions[key] = ort.InferenceSession(model_path, ort_options, providers=providers)
-            print(f"✓ [LOADED] {key.upper():<10} -> {model_path}", flush=True)
+            file_size = os.path.getsize(model_path)
+            if file_size < 10_000:
+                print(f"✗ [INVALID/LFS POINTER] {key.upper():<10} -> {model_path} ({file_size} bytes)", flush=True)
+                continue
+            model_paths[key] = model_path
+            print(f"✓ [READY]  {key.upper():<10} -> {model_path} ({round(file_size/1e6, 1)} MB)", flush=True)
         else:
             print(f"✗ [MISSING] {key.upper():<10} -> Expected pattern: {pattern}", flush=True)
+
+    # Preload lightweight detector at startup so /health is instant and first request is fast
+    if "detector" in model_paths:
+        get_session("detector")
     print("=======================================================\n", flush=True)
 
 
 # ====================================================================
-# 3. PREPROCESSING PIPELINES
+# 3. PREPROCESSING PIPELINES (SINGLE-PASS DECODE + EXIF ORIENTATION FIX)
 # ====================================================================
-def preprocess_pytorch(image_bytes: bytes, target_size=(224, 224)) -> np.ndarray:
+def decode_image(image_input: Union[bytes, Image.Image], max_side: int = 1280) -> Image.Image:
+    """Decode once, fix mobile EXIF rotation, convert to RGB, and cap 4K uploads."""
+    if isinstance(image_input, Image.Image):
+        return image_input
+    img = Image.open(io.BytesIO(image_input))
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.BILINEAR)
+    return img
+
+def preprocess_pytorch(image_input: Union[bytes, Image.Image], target_size=(224, 224)) -> np.ndarray:
     """Used for BCS, Mastitis, and Breed (CHW, 224x224, ImageNet normalized)."""
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize(target_size)
-    img_np = np.array(img, dtype=np.float32) / 255.0
+    img = decode_image(image_input).resize(target_size, Image.BILINEAR)
+    img_np = np.asarray(img, dtype=np.float32) / 255.0
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
     std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
     img_np = (img_np - mean) / std
     return np.expand_dims(np.transpose(img_np, (2, 0, 1)), axis=0) # [1, 3, 224, 224]
 
-def preprocess_disease(image_bytes: bytes) -> np.ndarray:
+def preprocess_disease(image_input: Union[bytes, Image.Image]) -> np.ndarray:
     """Used for Disease Model (HWC, 300x300, 0..255 unnormalized float32)."""
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB").resize((300, 300))
+    img = decode_image(image_input).resize((300, 300), Image.BILINEAR)
     return np.expand_dims(np.asarray(img, dtype=np.float32), axis=0) # [1, 300, 300, 3]
 
 
@@ -158,9 +213,8 @@ RTMDET_STD_BGR = np.array([57.375, 57.12, 58.395], dtype=np.float32)
 BYPASS_COW_GATE_SCAN_TYPES = {"udder", "mastitis", "muzzle_hoof_fmd", "disease", "muzzle", "hoof"}
 
 
-def crop_cattle_bytes(image_bytes: bytes, bbox: List[int], pad_ratio: float = 0.05) -> bytes:
-    """Crop the largest foreground cow with a small margin for downstream BCS/Disease/Breed models."""
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+def crop_cattle_image(img: Image.Image, bbox: List[int], pad_ratio: float = 0.05) -> Image.Image:
+    """Crop the largest foreground cow in memory with a small margin for downstream models."""
     orig_w, orig_h = img.size
     x1, y1, x2, y2 = bbox
     pad_x = int(round((x2 - x1) * pad_ratio))
@@ -170,23 +224,22 @@ def crop_cattle_bytes(image_bytes: bytes, bbox: List[int], pad_ratio: float = 0.
     cx2 = min(orig_w, x2 + pad_x)
     cy2 = min(orig_h, y2 + pad_y)
     if cx2 <= cx1 or cy2 <= cy1:
-        return image_bytes
-    buf = io.BytesIO()
-    img.crop((cx1, cy1, cx2, cy2)).save(buf, format="JPEG", quality=95)
-    return buf.getvalue()
+        return img
+    return img.crop((cx1, cy1, cx2, cy2))
 
 
-def detect_cattle(image_bytes: bytes, cow_conf: float = 0.30, other_conf: float = 0.45) -> Dict[str, Any]:
+def detect_cattle(image_input: Union[bytes, Image.Image], cow_conf: float = 0.30, other_conf: float = 0.45) -> Dict[str, Any]:
     """
     Apache-2.0 MMDetection RTMDet-Tiny ONNX cattle detector (640x640, BGR, top-left pad, baked-in NMS).
     Returns cattle_count, cows sorted largest-foreground-first by bbox area, and non-cattle objects.
     """
-    if "detector" not in sessions:
+    detector_session = get_session("detector")
+    if detector_session is None:
         return {"enabled": False, "cattle_count": 1, "confidence": 1.0, "detections": [], "other_objects": []}
 
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img = decode_image(image_input)
     orig_w, orig_h = img.size
-    inp_shape = sessions["detector"].get_inputs()[0].shape
+    inp_shape = detector_session.get_inputs()[0].shape
     target = int(inp_shape[2]) if len(inp_shape) > 2 and isinstance(inp_shape[2], int) else 640
 
     # MMDetection pipeline.json: aspect-ratio resize + top-left anchored Pad (114, 114, 114)
@@ -201,8 +254,8 @@ def detect_cattle(image_bytes: bytes, cow_conf: float = 0.30, other_conf: float 
     tensor = (arr_bgr - RTMDET_MEAN_BGR) / RTMDET_STD_BGR
     tensor = np.expand_dims(np.transpose(tensor, (2, 0, 1)), axis=0)  # [1, 3, 640, 640]
 
-    outputs = sessions["detector"].run(
-        None, {sessions["detector"].get_inputs()[0].name: tensor}
+    outputs = detector_session.run(
+        None, {detector_session.get_inputs()[0].name: tensor}
     )
     dets = outputs[0][0]                  # [N, 5]: x1, y1, x2, y2, confidence
     labels = outputs[1][0].astype(np.int64)  # [N]: COCO class IDs
@@ -405,6 +458,7 @@ def root():
         "status": "online",
         "supported_scan_types": ["full_body", "rump_bcs", "muzzle_hoof_fmd", "udder"],
         "supabase_connected": supabase_client is not None,
+        "models_available": list(model_paths.keys()),
         "models_loaded": list(sessions.keys()),
         "total_taxonomy_breeds": len(CLASS_NAMES)
     }
@@ -413,8 +467,9 @@ def root():
 def health():
     return {
         "status": "healthy",
+        "available_models": list(model_paths.keys()),
         "active_models": list(sessions.keys()),
-        "onnx_sessions": {k: "ready" for k in sessions.keys()}
+        "onnx_sessions": {k: ("loaded" if k in sessions else "lazy_ready") for k in model_paths.keys()}
     }
 
 @app.get("/classes")
@@ -450,6 +505,7 @@ async def analyze_cattle(
     """
     start = time.time()
     contents = await file.read()
+    img = decode_image(contents)
     scan_type_clean = scan_type.strip().lower()
 
     # Format 15-digit NAIT / NLIS RFID tag
@@ -475,7 +531,7 @@ async def analyze_cattle(
             "reason": f"Close-up anatomical scan ({scan_type_clean}): whole-cow gate bypassed",
         }
     else:
-        det = detect_cattle(contents)
+        det = detect_cattle(img)
         cattle_count = det["cattle_count"]
 
         if det["enabled"] and cattle_count == 0:
@@ -504,7 +560,7 @@ async def analyze_cattle(
 
         if det["enabled"] and cattle_count > 1:
             primary_cow = det["detections"][0]
-            contents = crop_cattle_bytes(contents, primary_cow["bbox"])
+            img = crop_cattle_image(img, primary_cow["bbox"])
             cattle_detection_meta = {
                 "cattle_detected": True,
                 "cattle_count": cattle_count,
@@ -537,13 +593,19 @@ async def analyze_cattle(
     # BRANCH 1: UDDER SCAN (Mastitis ConvNeXt-Tiny)
     # -------------------------------------------------------------
     if scan_type_clean in ["udder", "mastitis"]:
-        if "mastitis" in sessions:
+        mastitis_sess = get_session("mastitis")
+        if mastitis_sess is not None:
             try:
-                logits = sessions["mastitis"].run(
-                    None, {sessions["mastitis"].get_inputs()[0].name: preprocess_pytorch(contents)}
+                logits = mastitis_sess.run(
+                    None, {mastitis_sess.get_inputs()[0].name: preprocess_pytorch(img)}
                 )[0]
-                val = float(np.squeeze(logits))
-                prob = float(1.0 / (1.0 + np.exp(-val)))
+                vec = np.asarray(logits).reshape(-1)
+                if vec.size >= 2:
+                    shifted = vec - np.max(vec)
+                    probs = np.exp(shifted) / np.sum(np.exp(shifted))
+                    prob = float(probs[1])
+                else:
+                    prob = float(1.0 / (1.0 + np.exp(-float(vec[0]))))
                 is_m = bool(prob > 0.5)
                 response["predictions"]["mastitis"] = {
                     "detected": is_m,
@@ -566,10 +628,11 @@ async def analyze_cattle(
     elif scan_type_clean in ["rump_bcs", "bcs", "rump"]:
         # Execute BCS model only
         bcs_score = 3.25
-        if "bcs" in sessions:
+        bcs_sess = get_session("bcs")
+        if bcs_sess is not None:
             try:
-                bcs_out = sessions["bcs"].run(
-                    None, {sessions["bcs"].get_inputs()[0].name: preprocess_pytorch(contents)}
+                bcs_out = bcs_sess.run(
+                    None, {bcs_sess.get_inputs()[0].name: preprocess_pytorch(img)}
                 )[0]
                 raw = float(np.squeeze(bcs_out))
                 bcs_score = round(max(1.0, min(5.0, raw)), 2)
@@ -618,11 +681,13 @@ async def analyze_cattle(
     # BRANCH 3: MUZZLE / HOOF SCAN (Disease FMD/LSD Only)
     # -------------------------------------------------------------
     elif scan_type_clean in ["muzzle_hoof_fmd", "disease", "muzzle", "hoof"]:
-        if "disease" in sessions:
-            dis_logits = sessions["disease"].run(
-                None, {sessions["disease"].get_inputs()[0].name: preprocess_disease(contents)}
+        disease_sess = get_session("disease")
+        if disease_sess is not None:
+            dis_logits = disease_sess.run(
+                None, {disease_sess.get_inputs()[0].name: preprocess_disease(img)}
             )[0]
-            dis_probs = np.exp(dis_logits[0]) / np.sum(np.exp(dis_logits[0]))
+            shifted = dis_logits[0] - np.max(dis_logits[0])
+            dis_probs = np.exp(shifted) / np.sum(np.exp(shifted))
             dis_classes = ["Healthy", "Foot & Mouth (FMD)", "Lumpy Skin Disease (LSD)"]
             top = int(np.argmax(dis_probs))
             response["predictions"]["disease"] = {
@@ -639,10 +704,11 @@ async def analyze_cattle(
     else:
         # A. BCS Model
         bcs_score = 3.25
-        if "bcs" in sessions:
+        bcs_sess = get_session("bcs")
+        if bcs_sess is not None:
             try:
-                bcs_out = sessions["bcs"].run(
-                    None, {sessions["bcs"].get_inputs()[0].name: preprocess_pytorch(contents)}
+                bcs_out = bcs_sess.run(
+                    None, {bcs_sess.get_inputs()[0].name: preprocess_pytorch(img)}
                 )[0]
                 raw = float(np.squeeze(bcs_out))
                 bcs_score = round(max(1.0, min(5.0, raw)), 2)
@@ -659,11 +725,13 @@ async def analyze_cattle(
         }
 
         # B. Disease Model
-        if "disease" in sessions:
-            dis_logits = sessions["disease"].run(
-                None, {sessions["disease"].get_inputs()[0].name: preprocess_disease(contents)}
+        disease_sess = get_session("disease")
+        if disease_sess is not None:
+            dis_logits = disease_sess.run(
+                None, {disease_sess.get_inputs()[0].name: preprocess_disease(img)}
             )[0]
-            dis_probs = np.exp(dis_logits[0]) / np.sum(np.exp(dis_logits[0]))
+            shifted = dis_logits[0] - np.max(dis_logits[0])
+            dis_probs = np.exp(shifted) / np.sum(np.exp(shifted))
             dis_classes = ["Healthy", "Foot & Mouth (FMD)", "Lumpy Skin Disease (LSD)"]
             top = int(np.argmax(dis_probs))
             response["predictions"]["disease"] = {
@@ -673,14 +741,15 @@ async def analyze_cattle(
             }
 
         # C. Breed Model
-        if "breed" in sessions:
+        breed_sess = get_session("breed")
+        if breed_sess is not None:
             try:
-                inp_shape = sessions["breed"].get_inputs()[0].shape
+                inp_shape = breed_sess.get_inputs()[0].shape
                 h = inp_shape[2] if len(inp_shape) > 2 and isinstance(inp_shape[2], int) and inp_shape[2] > 0 else 224
                 w = inp_shape[3] if len(inp_shape) > 3 and isinstance(inp_shape[3], int) and inp_shape[3] > 0 else 224
-                tensor_b = preprocess_pytorch(contents, (w, h))
-                b_logits = sessions["breed"].run(
-                    None, {sessions["breed"].get_inputs()[0].name: tensor_b}
+                tensor_b = preprocess_pytorch(img, (w, h))
+                b_logits = breed_sess.run(
+                    None, {breed_sess.get_inputs()[0].name: tensor_b}
                 )[0]
                 logits_vec = b_logits[0] if b_logits.ndim > 1 else b_logits
                 b_probs = np.exp(logits_vec - np.max(logits_vec))
