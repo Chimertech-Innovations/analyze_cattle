@@ -53,7 +53,7 @@ ort_options.intra_op_num_threads = ORT_THREADS
 ort_options.inter_op_num_threads = 1
 ort_options.enable_cpu_mem_arena = False
 ort_options.enable_mem_pattern = False
-ort_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+ort_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
 
 providers = ["CPUExecutionProvider"]
 sessions: Dict[str, ort.InferenceSession] = {}
@@ -167,9 +167,11 @@ def load_all_models():
         else:
             print(f"✗ [MISSING] {key.upper():<10} -> Expected pattern: {pattern}", flush=True)
 
-    # Preload lightweight detector at startup so /health is instant and first request is fast
-    if "detector" in model_paths:
-        get_session("detector")
+    # Preload full_body pipeline models at startup (~320MB total, safely under 512MB)
+    # so the very first request has zero model-load delay; mastitis stays lazy-swapped.
+    for preload_key in ("detector", "bcs", "disease", "breed"):
+        if preload_key in model_paths:
+            get_session(preload_key)
     print("=======================================================\n", flush=True)
 
 
@@ -205,12 +207,61 @@ def preprocess_disease(image_input: Union[bytes, Image.Image]) -> np.ndarray:
 COCO_COW_CLASS_ID = 19
 COCO_LABELS = {
     0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck",
-    14: "bird", 15: "cat", 16: "dog", 17: "horse", 18: "sheep", 19: "cow",
+    13: "bench", 14: "bird", 15: "cat", 16: "dog", 17: "horse", 18: "sheep", 19: "cow",
     20: "elephant", 21: "bear", 22: "zebra", 23: "giraffe",
+    56: "chair", 57: "couch", 58: "potted plant", 59: "bed", 60: "dining table", 62: "tv",
 }
 RTMDET_MEAN_BGR = np.array([103.53, 116.28, 123.675], dtype=np.float32)
 RTMDET_STD_BGR = np.array([57.375, 57.12, 58.395], dtype=np.float32)
 BYPASS_COW_GATE_SCAN_TYPES = {"udder", "mastitis", "muzzle_hoof_fmd", "disease", "muzzle", "hoof"}
+
+# Tightened RTMDet-Tiny gate defaults (prevents stone-wall false positives & multi-cow over-counting)
+COW_CONF_THRESHOLD = float(os.getenv("COW_CONF_THRESHOLD", "0.55"))
+COW_NMS_IOU_THRESHOLD = float(os.getenv("COW_NMS_IOU_THRESHOLD", "0.40"))
+COW_CONTAINMENT_THRESHOLD = float(os.getenv("COW_CONTAINMENT_THRESHOLD", "0.70"))
+COW_MIN_AREA_RATIO = float(os.getenv("COW_MIN_AREA_RATIO", "0.015"))
+
+
+def _box_iou_and_iomin(box_a: List[float], box_b: List[float]):
+    """Compute IoU and containment ratio (intersection / min_area) between two [x1, y1, x2, y2] boxes."""
+    ix1 = max(box_a[0], box_b[0])
+    iy1 = max(box_a[1], box_b[1])
+    ix2 = min(box_a[2], box_b[2])
+    iy2 = min(box_a[3], box_b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0, 0.0
+    area_a = max(0.0, box_a[2] - box_a[0]) * max(0.0, box_a[3] - box_a[1])
+    area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
+    union = area_a + area_b - inter
+    iou = inter / union if union > 1e-6 else 0.0
+    min_a = min(area_a, area_b)
+    iomin = inter / min_a if min_a > 1e-6 else 0.0
+    return iou, iomin
+
+
+def _deduplicate_cow_detections(
+    candidates: List[Dict[str, Any]],
+    iou_threshold: float = COW_NMS_IOU_THRESHOLD,
+    containment_threshold: float = COW_CONTAINMENT_THRESHOLD,
+) -> List[Dict[str, Any]]:
+    """
+    Post-NMS + nested-box containment suppression for RTMDet-Tiny cow detections.
+    RTMDet's exported ONNX uses a loose 0.65 NMS threshold; this tight pass eliminates
+    overlapping duplicates and nested sub-part boxes (rump/torso inside full cow).
+    """
+    ordered = sorted(candidates, key=lambda c: c["confidence"], reverse=True)
+    kept: List[Dict[str, Any]] = []
+    for cand in ordered:
+        duplicate = False
+        for prev in kept:
+            iou, iomin = _box_iou_and_iomin(cand["bbox"], prev["bbox"])
+            if iou >= iou_threshold or iomin >= containment_threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(cand)
+    return kept
 
 
 def crop_cattle_image(img: Image.Image, bbox: List[int], pad_ratio: float = 0.05) -> Image.Image:
@@ -228,10 +279,18 @@ def crop_cattle_image(img: Image.Image, bbox: List[int], pad_ratio: float = 0.05
     return img.crop((cx1, cy1, cx2, cy2))
 
 
-def detect_cattle(image_input: Union[bytes, Image.Image], cow_conf: float = 0.30, other_conf: float = 0.45) -> Dict[str, Any]:
+def detect_cattle(
+    image_input: Union[bytes, Image.Image],
+    cow_conf: float = COW_CONF_THRESHOLD,
+    other_conf: float = 0.45,
+    nms_iou: float = COW_NMS_IOU_THRESHOLD,
+    containment_thr: float = COW_CONTAINMENT_THRESHOLD,
+    min_area_ratio: float = COW_MIN_AREA_RATIO,
+) -> Dict[str, Any]:
     """
-    Apache-2.0 MMDetection RTMDet-Tiny ONNX cattle detector (640x640, BGR, top-left pad, baked-in NMS).
-    Returns cattle_count, cows sorted largest-foreground-first by bbox area, and non-cattle objects.
+    Apache-2.0 MMDetection RTMDet-Tiny ONNX cattle detector (640x640, BGR, top-left pad)
+    with tightened confidence threshold, cross-class conflict suppression, and post-NMS
+    + nested-box containment filtering to eliminate false positives and over-counting.
     """
     detector_session = get_session("detector")
     if detector_session is None:
@@ -257,44 +316,68 @@ def detect_cattle(image_input: Union[bytes, Image.Image], cow_conf: float = 0.30
     outputs = detector_session.run(
         None, {detector_session.get_inputs()[0].name: tensor}
     )
-    dets = outputs[0][0]                  # [N, 5]: x1, y1, x2, y2, confidence
+    dets = outputs[0][0]                     # [N, 5]: x1, y1, x2, y2, confidence
     labels = outputs[1][0].astype(np.int64)  # [N]: COCO class IDs
 
-    # 1. Cattle (COCO class 19: cow)
-    min_area = 0.005 * (orig_w * orig_h)
-    valid_cows: List[Dict[str, Any]] = []
+    # Collect non-cow boxes first for cross-class conflict suppression & rejection labels
+    other_dets: List[Dict[str, Any]] = []
+    raw_cows: List[Dict[str, Any]] = []
+    min_area = min_area_ratio * (orig_w * orig_h)
+
     for det_row, cid in zip(dets, labels):
-        if int(cid) != COCO_COW_CLASS_ID:
-            continue
+        cid_int = int(cid)
         score = float(det_row[4])
-        if score < cow_conf:
-            continue
         x1 = max(0.0, float(det_row[0]) / scale)
         y1 = max(0.0, float(det_row[1]) / scale)
         x2 = min(float(orig_w), float(det_row[2]) / scale)
         y2 = min(float(orig_h), float(det_row[3]) / scale)
-        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
-        if area >= min_area:
-            valid_cows.append({
-                "confidence": round(score, 4),
-                "bbox": [round(x1), round(y1), round(x2), round(y2)],
-                "area": round(area, 1),
+
+        if cid_int == COCO_COW_CLASS_ID:
+            if score < cow_conf:
+                continue
+            area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            if area >= min_area:
+                raw_cows.append({
+                    "confidence": round(score, 4),
+                    "bbox": [round(x1), round(y1), round(x2), round(y2)],
+                    "area": round(area, 1),
+                })
+        elif score >= other_conf:
+            other_dets.append({
+                "class_id": cid_int,
+                "label": COCO_LABELS.get(cid_int, "non-cattle object"),
+                "confidence": score,
+                "bbox": [x1, y1, x2, y2],
             })
+
+    # Cross-class conflict suppression: drop cow box if a higher-confidence non-cow
+    # object (e.g. couch/chair/person/horse) occupies the same region (IoU >= 0.50)
+    filtered_cows: List[Dict[str, Any]] = []
+    for cow in raw_cows:
+        conflicted = False
+        for other in other_dets:
+            if other["confidence"] > cow["confidence"]:
+                iou, _ = _box_iou_and_iomin(cow["bbox"], other["bbox"])
+                if iou >= 0.50:
+                    conflicted = True
+                    break
+        if not conflicted:
+            filtered_cows.append(cow)
+
+    # Tight post-NMS + nested-box containment filter
+    valid_cows = _deduplicate_cow_detections(
+        filtered_cows, iou_threshold=nms_iou, containment_threshold=containment_thr
+    )
 
     # Sort descending by bbox area so index 0 is the largest foreground cow
     valid_cows.sort(key=lambda c: c["area"], reverse=True)
 
-    # 2. Other prominent non-cattle objects (for helpful invalid_image messages, e.g. "person")
+    # Prominent non-cattle objects (for helpful invalid_image messages)
     other_labels: List[str] = []
     if len(valid_cows) == 0:
-        for det_row, cid in zip(dets, labels):
-            cid_int = int(cid)
-            if cid_int == COCO_COW_CLASS_ID:
-                continue
-            if float(det_row[4]) >= other_conf:
-                label = COCO_LABELS.get(cid_int, "non-cattle object")
-                if label not in other_labels:
-                    other_labels.append(label)
+        for other in other_dets:
+            if other["label"] not in other_labels:
+                other_labels.append(other["label"])
 
     return {
         "enabled": True,
