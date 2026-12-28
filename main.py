@@ -220,6 +220,8 @@ COW_CONF_THRESHOLD = float(os.getenv("COW_CONF_THRESHOLD", "0.55"))
 COW_NMS_IOU_THRESHOLD = float(os.getenv("COW_NMS_IOU_THRESHOLD", "0.40"))
 COW_CONTAINMENT_THRESHOLD = float(os.getenv("COW_CONTAINMENT_THRESHOLD", "0.70"))
 COW_MIN_AREA_RATIO = float(os.getenv("COW_MIN_AREA_RATIO", "0.015"))
+DISEASE_CONF_THRESHOLD = float(os.getenv("DISEASE_CONF_THRESHOLD", "0.70"))
+FULL_BODY_FMD_CONF_THRESHOLD = float(os.getenv("FULL_BODY_FMD_CONF_THRESHOLD", "0.85"))
 
 
 def _box_iou_and_iomin(box_a: List[float], box_b: List[float]):
@@ -398,6 +400,69 @@ def get_bcs_status(bcs_score: float):
     return condition_status, body_condition_status
 
 
+def get_ration_trigger(bcs_score: float) -> Dict[str, Any]:
+    """Aligned with get_bcs_status: thin (<2.5), ideal (2.5-3.75), fat (>3.75)."""
+    condition_status, _ = get_bcs_status(bcs_score)
+    if condition_status == "thin":
+        return {
+            "title": "MooPoshaq Intensive Boost",
+            "recommended_quantity_kg": 2.50,
+            "reason": "Cattle is thin / under-conditioned (BCS < 2.50)"
+        }
+    if condition_status == "fat":
+        return {
+            "title": "Calorie-Controlled Fiber Ration",
+            "recommended_quantity_kg": 0.00,
+            "reason": "Cattle is over-conditioned / fat (BCS > 3.75); reduce energy-dense concentrates"
+        }
+    return {
+        "title": "Maintenance Ration",
+        "recommended_quantity_kg": 0.00,
+        "reason": "Cattle is in ideal condition (BCS 2.50-3.75)"
+    }
+
+
+def evaluate_disease(
+    disease_sess: ort.InferenceSession,
+    img: Image.Image,
+    scan_type_clean: str,
+) -> Dict[str, Any]:
+    """
+    Runs disease ONNX model with clinical confidence threshold (>=0.70, and >=0.85 for
+    distant full_body FMD) so low-confidence noise never triggers false FMD alerts.
+    """
+    dis_logits = disease_sess.run(
+        None, {disease_sess.get_inputs()[0].name: preprocess_disease(img)}
+    )[0]
+    shifted = dis_logits[0] - np.max(dis_logits[0])
+    dis_probs = np.exp(shifted) / np.sum(np.exp(shifted))
+    dis_classes = ["Healthy", "Foot & Mouth (FMD)", "Lumpy Skin Disease (LSD)"]
+    top = int(np.argmax(dis_probs))
+    top_conf = float(dis_probs[top])
+
+    if top != 0:
+        is_full_body = scan_type_clean not in {"muzzle_hoof_fmd", "disease", "muzzle", "hoof"}
+        required_thr = FULL_BODY_FMD_CONF_THRESHOLD if (is_full_body and top == 1) else DISEASE_CONF_THRESHOLD
+        if top_conf >= required_thr:
+            return {
+                "detected": True,
+                "condition": dis_classes[top],
+                "confidence": round(top_conf, 4),
+            }
+        return {
+            "detected": False,
+            "condition": "Healthy",
+            "confidence": round(float(dis_probs[0]), 4),
+            "note": f"Below threshold: {dis_classes[top]} score ({round(top_conf, 4)}) < {required_thr}",
+        }
+
+    return {
+        "detected": False,
+        "condition": "Healthy",
+        "confidence": round(top_conf, 4),
+    }
+
+
 # ====================================================================
 # 4. BACKGROUND TASK: RESILIENT SUPABASE TELEMETRY WRITER
 # ====================================================================
@@ -548,9 +613,14 @@ def root():
 
 @app.get("/health")
 def health():
+    expected = ["detector", "bcs", "mastitis", "disease", "breed"]
+    missing = [k for k in expected if k not in model_paths]
+    core_ready = all(k in model_paths for k in ("detector", "bcs", "disease", "breed"))
     return {
-        "status": "healthy",
+        "status": "healthy" if core_ready else "degraded",
+        "models_loaded": list(sessions.keys()),
         "available_models": list(model_paths.keys()),
+        "missing_models": missing,
         "active_models": list(sessions.keys()),
         "onnx_sessions": {k: ("loaded" if k in sessions else "lazy_ready") for k in model_paths.keys()}
     }
@@ -615,6 +685,16 @@ async def analyze_cattle(
         }
     else:
         det = detect_cattle(img)
+        if not det["enabled"]:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "error",
+                    "error_code": "DETECTOR_MODEL_UNAVAILABLE",
+                    "message": "Cattle detector ONNX model is not loaded on this server. Check /health and ONNX model files.",
+                    "latency_ms": round((time.time() - start) * 1000, 2),
+                },
+            )
         cattle_count = det["cattle_count"]
 
         if det["enabled"] and cattle_count == 0:
@@ -709,18 +789,23 @@ async def analyze_cattle(
     # BRANCH 2: RUMP / TAILHEAD SCAN (BCS Only - FMD/LSD Bypassed)
     # -------------------------------------------------------------
     elif scan_type_clean in ["rump_bcs", "bcs", "rump"]:
-        # Execute BCS model only
-        bcs_score = 3.25
+        # Execute BCS model only (no silent 3.25 fallback if model is missing)
         bcs_sess = get_session("bcs")
-        if bcs_sess is not None:
-            try:
-                bcs_out = bcs_sess.run(
-                    None, {bcs_sess.get_inputs()[0].name: preprocess_pytorch(img)}
-                )[0]
-                raw = float(np.squeeze(bcs_out))
-                bcs_score = round(max(1.0, min(5.0, raw)), 2)
-            except Exception as e:
-                bcs_score = 3.25
+        if bcs_sess is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "error",
+                    "error_code": "BCS_MODEL_UNAVAILABLE",
+                    "message": "BCS ONNX model is not loaded on this server. Check /health and ONNX model files.",
+                    "latency_ms": round((time.time() - start) * 1000, 2),
+                },
+            )
+        bcs_out = bcs_sess.run(
+            None, {bcs_sess.get_inputs()[0].name: preprocess_pytorch(img)}
+        )[0]
+        raw = float(np.squeeze(bcs_out))
+        bcs_score = round(max(1.0, min(5.0, raw)), 2)
         condition_status, body_condition_status = get_bcs_status(bcs_score)
         response["predictions"]["bcs"] = {
             "bcs_score": bcs_score,
@@ -740,25 +825,8 @@ async def analyze_cattle(
             "reason": "Anatomical rump crop: FMD lesions manifest only on mouth/feet"
         }
 
-        # Ration trigger
-        if bcs_score < 2.50:
-            response["ration_trigger"] = {
-                "title": "MooPoshaq Intensive Boost",
-                "recommended_quantity_kg": 2.50,
-                "reason": "Cattle is severely thin (BCS < 2.50)"
-            }
-        elif bcs_score < 3.00:
-            response["ration_trigger"] = {
-                "title": "MooPoshaq Supplement",
-                "recommended_quantity_kg": 1.50,
-                "reason": "Cattle is thin (BCS < 3.00 Alert)"
-            }
-        else:
-            response["ration_trigger"] = {
-                "title": "Maintenance Ration",
-                "recommended_quantity_kg": 0.00,
-                "reason": "Cattle is in ideal condition"
-            }
+        # Ration trigger (aligned with get_bcs_status)
+        response["ration_trigger"] = get_ration_trigger(bcs_score)
 
     # -------------------------------------------------------------
     # BRANCH 3: MUZZLE / HOOF SCAN (Disease FMD/LSD Only)
@@ -766,18 +834,7 @@ async def analyze_cattle(
     elif scan_type_clean in ["muzzle_hoof_fmd", "disease", "muzzle", "hoof"]:
         disease_sess = get_session("disease")
         if disease_sess is not None:
-            dis_logits = disease_sess.run(
-                None, {disease_sess.get_inputs()[0].name: preprocess_disease(img)}
-            )[0]
-            shifted = dis_logits[0] - np.max(dis_logits[0])
-            dis_probs = np.exp(shifted) / np.sum(np.exp(shifted))
-            dis_classes = ["Healthy", "Foot & Mouth (FMD)", "Lumpy Skin Disease (LSD)"]
-            top = int(np.argmax(dis_probs))
-            response["predictions"]["disease"] = {
-                "detected": bool(top != 0),
-                "condition": dis_classes[top],
-                "confidence": round(float(dis_probs[top]), 4)
-            }
+            response["predictions"]["disease"] = evaluate_disease(disease_sess, img, scan_type_clean)
         else:
             response["predictions"]["disease"] = {"error": "Disease model not loaded"}
 
@@ -785,18 +842,23 @@ async def analyze_cattle(
     # BRANCH 4: FULL BODY SCAN (BCS + Disease + Breed)
     # -------------------------------------------------------------
     else:
-        # A. BCS Model
-        bcs_score = 3.25
+        # A. BCS Model (no silent 3.25 fallback if model is missing)
         bcs_sess = get_session("bcs")
-        if bcs_sess is not None:
-            try:
-                bcs_out = bcs_sess.run(
-                    None, {bcs_sess.get_inputs()[0].name: preprocess_pytorch(img)}
-                )[0]
-                raw = float(np.squeeze(bcs_out))
-                bcs_score = round(max(1.0, min(5.0, raw)), 2)
-            except Exception as e:
-                bcs_score = 3.25
+        if bcs_sess is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "error",
+                    "error_code": "BCS_MODEL_UNAVAILABLE",
+                    "message": "BCS ONNX model is not loaded on this server. Check /health and ONNX model files.",
+                    "latency_ms": round((time.time() - start) * 1000, 2),
+                },
+            )
+        bcs_out = bcs_sess.run(
+            None, {bcs_sess.get_inputs()[0].name: preprocess_pytorch(img)}
+        )[0]
+        raw = float(np.squeeze(bcs_out))
+        bcs_score = round(max(1.0, min(5.0, raw)), 2)
         condition_status, body_condition_status = get_bcs_status(bcs_score)
         response["predictions"]["bcs"] = {
             "bcs_score": bcs_score,
@@ -807,21 +869,10 @@ async def analyze_cattle(
             "alert": body_condition_status == "unhealthy"
         }
 
-        # B. Disease Model
+        # B. Disease Model (clinical threshold >=0.70, >=0.85 for full_body FMD)
         disease_sess = get_session("disease")
         if disease_sess is not None:
-            dis_logits = disease_sess.run(
-                None, {disease_sess.get_inputs()[0].name: preprocess_disease(img)}
-            )[0]
-            shifted = dis_logits[0] - np.max(dis_logits[0])
-            dis_probs = np.exp(shifted) / np.sum(np.exp(shifted))
-            dis_classes = ["Healthy", "Foot & Mouth (FMD)", "Lumpy Skin Disease (LSD)"]
-            top = int(np.argmax(dis_probs))
-            response["predictions"]["disease"] = {
-                "detected": bool(top != 0),
-                "condition": dis_classes[top],
-                "confidence": round(float(dis_probs[top]), 4)
-            }
+            response["predictions"]["disease"] = evaluate_disease(disease_sess, img, scan_type_clean)
 
         # C. Breed Model
         breed_sess = get_session("breed")
@@ -865,25 +916,8 @@ async def analyze_cattle(
                     "note": f"Staging fallback: {e}"
                 }
 
-        # D. Ration Trigger
-        if bcs_score < 2.50:
-            response["ration_trigger"] = {
-                "title": "MooPoshaq Intensive Boost",
-                "recommended_quantity_kg": 2.50,
-                "reason": "Cattle is severely thin (BCS < 2.50)"
-            }
-        elif bcs_score < 3.00:
-            response["ration_trigger"] = {
-                "title": "MooPoshaq Supplement",
-                "recommended_quantity_kg": 1.50,
-                "reason": "Cattle is thin (BCS < 3.00 Alert)"
-            }
-        else:
-            response["ration_trigger"] = {
-                "title": "Maintenance Ration",
-                "recommended_quantity_kg": 0.00,
-                "reason": "Cattle is in ideal condition"
-            }
+        # D. Ration Trigger (aligned with get_bcs_status)
+        response["ration_trigger"] = get_ration_trigger(bcs_score)
 
     # -------------------------------------------------------------
     # 5. METABOLIC ANALYTICS, CARE SUGGESTIONS & PRODUCT CATALOG
@@ -891,6 +925,8 @@ async def analyze_cattle(
     current_bcs = 3.25
     if "bcs" in response.get("predictions", {}):
         current_bcs = response["predictions"]["bcs"].get("bcs_score", 3.25)
+
+    current_condition_status, current_body_condition_status = get_bcs_status(current_bcs)
 
     # NASEM 2021 metabolic scaling
     est_weight = int(round(350.0 + (current_bcs - 1.0) * 35.0))  # e.g., BCS 3.0 -> 420kg
@@ -903,10 +939,11 @@ async def analyze_cattle(
         "daily_water_intake_l": water_intake,
         "udder_score": 3.4,
         "foot_score": 3.0,
-        "body_condition_status": "Healthy" if current_bcs >= 3.0 else "Unhealthy"
+        "condition_status": current_condition_status,
+        "body_condition_status": "Healthy" if current_body_condition_status == "healthy" else "Unhealthy"
     }
 
-    if current_bcs < 3.0:
+    if current_condition_status == "thin":
         response["care_suggestions"] = [
             "Increase high-energy concentrates and bypass protein ration immediately.",
             "Split daily concentrate ration into 3 smaller meals to optimize rumen pH.",
@@ -929,6 +966,23 @@ async def analyze_cattle(
                 "original_price_inr": 699,
                 "discount_pct": "14% OFF",
                 "image_url": "https://drive.google.com/file/d/1sGqHXruSdTwQIb_QP_zrvuxW0MdF041z/view?usp=drive_link"
+            }
+        ]
+    elif current_condition_status == "fat":
+        response["care_suggestions"] = [
+            "Reduce energy-dense concentrates and shift toward high-fiber forage/roughage.",
+            "Avoid sudden feed restriction; taper caloric intake gradually to prevent ketosis.",
+            "Encourage regular daily movement and active grazing.",
+            "Re-scan BCS in 14 days to track return toward ideal condition (2.5-3.75)."
+        ]
+        response["suggested_products"] = [
+            {
+                "product_id": "VDS1-507-A01-300G",
+                "name": "NutraKine Phos+ 300 g",
+                "price_inr": 249,
+                "original_price_inr": 299,
+                "discount_pct": "17% OFF",
+                "image_url": "https://drive.google.com/file/d/1CNUGdonlPtpx8Vq6t76z_ACCck_Bs73b/view?usp=drive_link"
             }
         ]
     else:
@@ -991,13 +1045,21 @@ async def analyze_cattle(
     est_pasture_dmi_kg = round(est_weight * 0.038, 1)
     urinary_n_g = round(est_pasture_dmi_kg * 0.22 * 0.16 * 0.70 * 1000, 1)
     ch4_g = round(est_pasture_dmi_kg * 21.6, 1)
+    is_high_nitrogen_risk = bool(urinary_n_g > 250)
+
+    if is_statutory_breach:
+        sustainability_status = "Audit Review Pending (Welfare Compliance)"
+    elif is_high_nitrogen_risk:
+        sustainability_status = "Mitigation Required (High Nitrogen Leaching Risk)"
+    else:
+        sustainability_status = "Fonterra Co-operative Difference Tier 1 Eligible"
 
     response["environmental_compliance"] = {
         "daily_pasture_dmi_kg": est_pasture_dmi_kg,
         "estimated_urinary_nitrogen_g_day": urinary_n_g,
-        "nitrogen_leaching_risk": "High" if urinary_n_g > 250 else "Controlled (Compliant with Regional Freshwater Rules)",
+        "nitrogen_leaching_risk": "High" if is_high_nitrogen_risk else "Controlled (Compliant with Regional Freshwater Rules)",
         "enteric_methane_ch4_g_day": ch4_g,
-        "processor_sustainability_status": "Fonterra Co-operative Difference Tier 1 Eligible" if not is_statutory_breach else "Audit Review Pending"
+        "processor_sustainability_status": sustainability_status
     }
 
     # Add dual pricing in NZD for Australasian catalog
