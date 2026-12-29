@@ -42,18 +42,25 @@ async def global_exception_handler(request, exc):
     )
 
 # ====================================================================
-# 1. OPTIMIZED ONNX RUNTIME ENGINE (MEMORY-SAFE FOR 512MB RENDER + FAST CPU)
+# 1. OPTIMIZED ONNX RUNTIME ENGINE (MEMORY-SAFE ON RENDER + MAX SPEED ON RAILWAY/LOCAL)
 # ====================================================================
 IS_RENDER = bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"))
+LOW_MEMORY_MODE = os.getenv("LOW_MEMORY_MODE", "1" if IS_RENDER else "0") == "1"
 ORT_THREADS = int(os.getenv("ORT_THREADS", "2" if IS_RENDER else str(min(os.cpu_count() or 2, 4))))
 
 ort_options = ort.SessionOptions()
 ort_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 ort_options.intra_op_num_threads = ORT_THREADS
 ort_options.inter_op_num_threads = 1
-ort_options.enable_cpu_mem_arena = False
-ort_options.enable_mem_pattern = False
-ort_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+# On Render Free (512MB), disable arenas to avoid OOM.
+# On Railway / local (>=1GB RAM), enable arenas + mem_pattern + full graph fusion for 2-3x faster Linux CPU inference.
+ort_options.enable_cpu_mem_arena = not LOW_MEMORY_MODE
+ort_options.enable_mem_pattern = not LOW_MEMORY_MODE
+ort_options.graph_optimization_level = (
+    ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+    if LOW_MEMORY_MODE else
+    ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+)
 
 providers = ["CPUExecutionProvider"]
 sessions: Dict[str, ort.InferenceSession] = {}
@@ -73,7 +80,7 @@ def get_session(key: str) -> Optional[ort.InferenceSession]:
     with _session_lock:
         if key in sessions:
             return sessions[key]
-        swap_key = _HEAVY_SWAP_PAIR.get(key)
+        swap_key = _HEAVY_SWAP_PAIR.get(key) if LOW_MEMORY_MODE else None
         if swap_key and swap_key in sessions:
             del sessions[swap_key]
             gc.collect()
@@ -431,11 +438,19 @@ def evaluate_disease(
     Runs disease ONNX model with clinical confidence threshold (>=0.70, and >=0.85 for
     distant full_body FMD) so low-confidence noise never triggers false FMD alerts.
     """
-    dis_logits = disease_sess.run(
-        None, {disease_sess.get_inputs()[0].name: preprocess_disease(img)}
-    )[0]
-    shifted = dis_logits[0] - np.max(dis_logits[0])
-    dis_probs = np.exp(shifted) / np.sum(np.exp(shifted))
+    raw_out = np.asarray(
+        disease_sess.run(
+            None, {disease_sess.get_inputs()[0].name: preprocess_disease(img)}
+        )[0][0],
+        dtype=np.float32,
+    )
+    # pashux_disease_fp32_fixed.onnx outputs `disease_probs` (already softmaxed, sum ~= 1.0).
+    # Avoid double-softmax, which caps maximum possible confidence at 0.5761.
+    if float(np.min(raw_out)) >= 0.0 and float(np.max(raw_out)) <= 1.0 and abs(float(np.sum(raw_out)) - 1.0) < 1e-2:
+        dis_probs = raw_out
+    else:
+        shifted = raw_out - np.max(raw_out)
+        dis_probs = np.exp(shifted) / np.sum(np.exp(shifted))
     dis_classes = ["Healthy", "Foot & Mouth (FMD)", "Lumpy Skin Disease (LSD)"]
     top = int(np.argmax(dis_probs))
     top_conf = float(dis_probs[top])
@@ -618,6 +633,8 @@ def health():
     core_ready = all(k in model_paths for k in ("detector", "bcs", "disease", "breed"))
     return {
         "status": "healthy" if core_ready else "degraded",
+        "low_memory_mode": LOW_MEMORY_MODE,
+        "ort_threads": ORT_THREADS,
         "models_loaded": list(sessions.keys()),
         "available_models": list(model_paths.keys()),
         "missing_models": missing,
@@ -854,8 +871,9 @@ async def analyze_cattle(
                     "latency_ms": round((time.time() - start) * 1000, 2),
                 },
             )
+        tensor_224 = preprocess_pytorch(img, (224, 224))
         bcs_out = bcs_sess.run(
-            None, {bcs_sess.get_inputs()[0].name: preprocess_pytorch(img)}
+            None, {bcs_sess.get_inputs()[0].name: tensor_224}
         )[0]
         raw = float(np.squeeze(bcs_out))
         bcs_score = round(max(1.0, min(5.0, raw)), 2)
@@ -881,7 +899,7 @@ async def analyze_cattle(
                 inp_shape = breed_sess.get_inputs()[0].shape
                 h = inp_shape[2] if len(inp_shape) > 2 and isinstance(inp_shape[2], int) and inp_shape[2] > 0 else 224
                 w = inp_shape[3] if len(inp_shape) > 3 and isinstance(inp_shape[3], int) and inp_shape[3] > 0 else 224
-                tensor_b = preprocess_pytorch(img, (w, h))
+                tensor_b = tensor_224 if (w == 224 and h == 224) else preprocess_pytorch(img, (w, h))
                 b_logits = breed_sess.run(
                     None, {breed_sess.get_inputs()[0].name: tensor_b}
                 )[0]
