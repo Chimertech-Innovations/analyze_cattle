@@ -397,35 +397,55 @@ def detect_cattle(
     }
 
 def get_bcs_status(bcs_score: float):
+    """
+    4-band BCS classification (aligned with Roche et al. 2004 DairyNZ 1-10 mapping):
+    - < 2.50 US (< 3.1 DairyNZ): severely_thin / unhealthy (alert=True)
+    - 2.50-2.99 US (3.1-4.6 DairyNZ): thin / needs_attention (alert=True)
+    - 3.00-3.75 US (4.7-7.0 DairyNZ): ideal / healthy (alert=False)
+    - > 3.75 US (> 7.0 DairyNZ): overconditioned / needs_attention (alert=True)
+    """
     if bcs_score < 2.5:
-        condition_status = "thin"
-    elif bcs_score <= 3.75:
-        condition_status = "ideal"
-    else:
-        condition_status = "fat"
-    body_condition_status = "healthy" if condition_status == "ideal" else "unhealthy"
-    return condition_status, body_condition_status
+        return "severely_thin", "unhealthy"
+    if bcs_score < 3.0:
+        return "thin", "needs_attention"
+    if bcs_score <= 3.75:
+        return "ideal", "healthy"
+    return "overconditioned", "needs_attention"
+
+
+def format_body_condition_label(body_condition_status: str) -> str:
+    return {
+        "healthy": "Healthy",
+        "unhealthy": "Unhealthy",
+        "needs_attention": "Needs Attention",
+    }.get(body_condition_status, body_condition_status.title())
 
 
 def get_ration_trigger(bcs_score: float) -> Dict[str, Any]:
-    """Aligned with get_bcs_status: thin (<2.5), ideal (2.5-3.75), fat (>3.75)."""
+    """Aligned with 4-band get_bcs_status thresholds."""
     condition_status, _ = get_bcs_status(bcs_score)
-    if condition_status == "thin":
+    if condition_status == "severely_thin":
         return {
             "title": "MooPoshaq Intensive Boost",
             "recommended_quantity_kg": 2.50,
-            "reason": "Cattle is thin / under-conditioned (BCS < 2.50)"
+            "reason": "Cattle is severely thin (BCS < 2.50 US / < 3.1 DairyNZ)"
         }
-    if condition_status == "fat":
+    if condition_status == "thin":
+        return {
+            "title": "MooPoshaq Supplement",
+            "recommended_quantity_kg": 1.50,
+            "reason": "Cattle is thin / needs attention (BCS 2.50-2.99 US / 3.1-4.6 DairyNZ)"
+        }
+    if condition_status == "overconditioned":
         return {
             "title": "Calorie-Controlled Fiber Ration",
             "recommended_quantity_kg": 0.00,
-            "reason": "Cattle is over-conditioned / fat (BCS > 3.75); reduce energy-dense concentrates"
+            "reason": "Cattle is overconditioned / needs attention (BCS > 3.75 US / > 7.0 DairyNZ); reduce energy-dense concentrates"
         }
     return {
         "title": "Maintenance Ration",
         "recommended_quantity_kg": 0.00,
-        "reason": "Cattle is in ideal condition (BCS 2.50-3.75)"
+        "reason": "Cattle is in ideal condition (BCS 3.00-3.75 US / 4.7-7.0 DairyNZ)"
     }
 
 
@@ -828,9 +848,9 @@ async def analyze_cattle(
             "bcs_score": bcs_score,
             "condition_status": condition_status,
             "body_condition_status": body_condition_status,
-            "udder_score": 3.4,
-            "foot_score": 3.0,
-            "alert": body_condition_status == "unhealthy"
+            "udder_score": None,
+            "foot_score": None,
+            "alert": condition_status != "ideal"
         }
 
         # Explicitly skip disease to prevent false alarms on rump crops
@@ -882,9 +902,9 @@ async def analyze_cattle(
             "bcs_score": bcs_score,
             "condition_status": condition_status,
             "body_condition_status": body_condition_status,
-            "udder_score": 3.4,
-            "foot_score": 3.0,
-            "alert": body_condition_status == "unhealthy"
+            "udder_score": None,
+            "foot_score": None,
+            "alert": condition_status != "ideal"
         }
 
         # B. Disease Model (clinical threshold >=0.70, >=0.85 for full_body FMD)
@@ -939,152 +959,154 @@ async def analyze_cattle(
 
     # -------------------------------------------------------------
     # 5. METABOLIC ANALYTICS, CARE SUGGESTIONS & PRODUCT CATALOG
+    # Excluded on non-BCS scans (udder, muzzle_hoof_fmd) — no 3.25 default.
     # -------------------------------------------------------------
-    current_bcs = 3.25
     if "bcs" in response.get("predictions", {}):
-        current_bcs = response["predictions"]["bcs"].get("bcs_score", 3.25)
+        current_bcs = response["predictions"]["bcs"]["bcs_score"]
+        current_condition_status, current_body_condition_status = get_bcs_status(current_bcs)
 
-    current_condition_status, current_body_condition_status = get_bcs_status(current_bcs)
+        # NASEM 2021 metabolic scaling
+        est_weight = int(round(350.0 + (current_bcs - 1.0) * 35.0))  # e.g., BCS 3.0 -> 420kg
+        dry_matter_feed = round(est_weight * 0.043, 1)              # ~18 kg daily intake
+        water_intake = int(round(est_weight * 0.107))                # ~45 L daily water
 
-    # NASEM 2021 metabolic scaling
-    est_weight = int(round(350.0 + (current_bcs - 1.0) * 35.0))  # e.g., BCS 3.0 -> 420kg
-    dry_matter_feed = round(est_weight * 0.043, 1)              # ~18 kg daily intake
-    water_intake = int(round(est_weight * 0.107))                # ~45 L daily water
+        response["analytics"] = {
+            "estimated_weight_kg": est_weight,
+            "daily_feed_intake_kg": dry_matter_feed,
+            "daily_water_intake_l": water_intake,
+            "udder_score": None,
+            "foot_score": None,
+            "condition_status": current_condition_status,
+            "body_condition_status": format_body_condition_label(current_body_condition_status)
+        }
 
-    response["analytics"] = {
-        "estimated_weight_kg": est_weight,
-        "daily_feed_intake_kg": dry_matter_feed,
-        "daily_water_intake_l": water_intake,
-        "udder_score": 3.4,
-        "foot_score": 3.0,
-        "condition_status": current_condition_status,
-        "body_condition_status": "Healthy" if current_body_condition_status == "healthy" else "Unhealthy"
-    }
+        if current_condition_status in ("severely_thin", "thin"):
+            response["care_suggestions"] = [
+                "Increase high-energy concentrates and bypass protein ration immediately.",
+                "Split daily concentrate ration into 3 smaller meals to optimize rumen pH.",
+                "Ensure fresh, clean drinking water is accessible within 10 meters.",
+                "Re-scan BCS in 7 days to evaluate body fat recovery rate."
+            ]
+            response["suggested_products"] = [
+                {
+                    "product_id": "VDS1-503-A01-500G",
+                    "name": "NutraKine Gain 500 g",
+                    "price_inr": 510,
+                    "original_price_inr": 549,
+                    "discount_pct": "7% OFF",
+                    "image_url": "https://drive.google.com/file/d/12hFHaVf2up9xw5jl0h3e7k3skIV5FQAy/view?usp=drive_link"
+                },
+                {
+                    "product_id": "VDS1-505-A01-005L",
+                    "name": "NutraKine Calcdex 1L",
+                    "price_inr": 599,
+                    "original_price_inr": 699,
+                    "discount_pct": "14% OFF",
+                    "image_url": "https://drive.google.com/file/d/1sGqHXruSdTwQIb_QP_zrvuxW0MdF041z/view?usp=drive_link"
+                }
+            ]
+        elif current_condition_status == "overconditioned":
+            response["care_suggestions"] = [
+                "Reduce energy-dense concentrates and shift toward high-fiber forage/roughage.",
+                "Avoid sudden feed restriction; taper caloric intake gradually to prevent ketosis.",
+                "Encourage regular daily movement and active grazing.",
+                "Re-scan BCS in 14 days to track return toward ideal condition (3.00-3.75)."
+            ]
+            response["suggested_products"] = [
+                {
+                    "product_id": "VDS1-507-A01-300G",
+                    "name": "NutraKine Phos+ 300 g",
+                    "price_inr": 249,
+                    "original_price_inr": 299,
+                    "discount_pct": "17% OFF",
+                    "image_url": "https://drive.google.com/file/d/1CNUGdonlPtpx8Vq6t76z_ACCck_Bs73b/view?usp=drive_link"
+                }
+            ]
+        else:
+            response["care_suggestions"] = [
+                "Continue a balanced diet with green fodder and quality feed.",
+                "Ensure fresh, clean drinking water is always available.",
+                "Provide essential mineral supplements as recommended.",
+                "Encourage regular movement and grazing."
+            ]
+            response["suggested_products"] = [
+                {
+                    "product_id": "VDS1-502-A01-500G",
+                    "name": "NutraKine Milk Booster 500 g",
+                    "price_inr": 510,
+                    "original_price_inr": 549,
+                    "discount_pct": "7% OFF",
+                    "image_url": "https://drive.google.com/file/d/1OqZ9--aKTD7cNIVAzlE6Ao-lA0ZFGZf2/view?usp=drive_link"
+                },
+                {
+                    "product_id": "VDS1-507-A01-300G",
+                    "name": "NutraKine Phos+ 300 g",
+                    "price_inr": 249,
+                    "original_price_inr": 299,
+                    "discount_pct": "17% OFF",
+                    "image_url": "https://drive.google.com/file/d/1CNUGdonlPtpx8Vq6t76z_ACCck_Bs73b/view?usp=drive_link"
+                }
+            ]
 
-    if current_condition_status == "thin":
-        response["care_suggestions"] = [
-            "Increase high-energy concentrates and bypass protein ration immediately.",
-            "Split daily concentrate ration into 3 smaller meals to optimize rumen pH.",
-            "Ensure fresh, clean drinking water is accessible within 10 meters.",
-            "Re-scan BCS in 7 days to evaluate body fat recovery rate."
-        ]
-        response["suggested_products"] = [
-            {
-                "product_id": "VDS1-503-A01-500G",
-                "name": "NutraKine Gain 500 g",
-                "price_inr": 510,
-                "original_price_inr": 549,
-                "discount_pct": "7% OFF",
-                "image_url": "https://drive.google.com/file/d/12hFHaVf2up9xw5jl0h3e7k3skIV5FQAy/view?usp=drive_link"
-            },
-            {
-                "product_id": "VDS1-505-A01-005L",
-                "name": "NutraKine Calcdex 1L",
-                "price_inr": 599,
-                "original_price_inr": 699,
-                "discount_pct": "14% OFF",
-                "image_url": "https://drive.google.com/file/d/1sGqHXruSdTwQIb_QP_zrvuxW0MdF041z/view?usp=drive_link"
-            }
-        ]
-    elif current_condition_status == "fat":
-        response["care_suggestions"] = [
-            "Reduce energy-dense concentrates and shift toward high-fiber forage/roughage.",
-            "Avoid sudden feed restriction; taper caloric intake gradually to prevent ketosis.",
-            "Encourage regular daily movement and active grazing.",
-            "Re-scan BCS in 14 days to track return toward ideal condition (2.5-3.75)."
-        ]
-        response["suggested_products"] = [
-            {
-                "product_id": "VDS1-507-A01-300G",
-                "name": "NutraKine Phos+ 300 g",
-                "price_inr": 249,
-                "original_price_inr": 299,
-                "discount_pct": "17% OFF",
-                "image_url": "https://drive.google.com/file/d/1CNUGdonlPtpx8Vq6t76z_ACCck_Bs73b/view?usp=drive_link"
-            }
-        ]
-    else:
-        response["care_suggestions"] = [
-            "Continue a balanced diet with green fodder and quality feed.",
-            "Ensure fresh, clean drinking water is always available.",
-            "Provide essential mineral supplements as recommended.",
-            "Encourage regular movement and grazing."
-        ]
-        response["suggested_products"] = [
-            {
-                "product_id": "VDS1-502-A01-500G",
-                "name": "NutraKine Milk Booster 500 g",
-                "price_inr": 510,
-                "original_price_inr": 549,
-                "discount_pct": "7% OFF",
-                "image_url": "https://drive.google.com/file/d/1OqZ9--aKTD7cNIVAzlE6Ao-lA0ZFGZf2/view?usp=drive_link"
-            },
-            {
-                "product_id": "VDS1-507-A01-300G",
-                "name": "NutraKine Phos+ 300 g",
-                "price_inr": 249,
-                "original_price_inr": 299,
-                "discount_pct": "17% OFF",
-                "image_url": "https://drive.google.com/file/d/1CNUGdonlPtpx8Vq6t76z_ACCck_Bs73b/view?usp=drive_link"
-            }
-        ]
+        # DairyNZ 1-10 & Dairy Australia 1-8 BCS Harmonization & Statutory Welfare Compliance
+        # Roche et al. (2004) regression standard via bcs_scale_mapping
+        bcs_scales = convert_bcs_scales(current_bcs)
+        dairynz_bcs = bcs_scales["dairynz"]["display"]
+        dairy_australia_bcs = bcs_scales["dairy_australia_earle"]["display"]
+        is_statutory_breach = bool(dairynz_bcs < 3.0)
 
-    # DairyNZ 1-10 & Dairy Australia 1-8 BCS Harmonization & Statutory Welfare Compliance
-    # Roche et al. (2004) regression standard via bcs_scale_mapping
-    bcs_scales = convert_bcs_scales(current_bcs)
-    dairynz_bcs = bcs_scales["dairynz"]["display"]
-    dairy_australia_bcs = bcs_scales["dairy_australia_earle"]["display"]
-    is_statutory_breach = bool(dairynz_bcs < 3.0)
-
-    if "bcs" in response.get("predictions", {}):
         response["predictions"]["bcs"]["bcs_scales"] = bcs_scales
         response["predictions"]["bcs"]["dairynz_bcs"] = dairynz_bcs
         response["predictions"]["bcs"]["dairy_australia_bcs"] = dairy_australia_bcs
         response["predictions"]["bcs"]["statutory_welfare_alert"] = is_statutory_breach
 
-    response["welfare_compliance"] = {
-        "jurisdiction": "NZ_AUS",
-        "dairynz_bcs": dairynz_bcs,
-        "dairy_australia_bcs": dairy_australia_bcs,
-        "scale_standard": "DairyNZ 1-10 / Dairy Australia 1-8 (Roche et al., 2004)",
-        "mapping_version": bcs_scales["mapping_version"],
-        "source": bcs_scales["source"],
-        "statutory_welfare_breach": is_statutory_breach,
-        "alert_status": "CRITICAL: STATUTORY WELFARE BREACH (<3.0 BCS)" if is_statutory_breach else "COMPLIANT",
-        "governing_law": "NZ Animal Welfare (Dairy Cattle) Code of Welfare 2019 / Animal Welfare Act 1999",
-        "action_protocol": (
-            "MANDATORY REMEDIATION: Draft animal immediately into preferential feeding mob. Prohibited from transport to meat plant or saleyards."
-            if is_statutory_breach else
-            "Standard seasonal pasture allocation; routine monthly herd condition monitoring."
-        )
-    }
+        response["welfare_compliance"] = {
+            "jurisdiction": "NZ_AUS",
+            "dairynz_bcs": dairynz_bcs,
+            "dairy_australia_bcs": dairy_australia_bcs,
+            "scale_standard": "DairyNZ 1-10 / Dairy Australia 1-8 (Roche et al., 2004)",
+            "mapping_version": bcs_scales["mapping_version"],
+            "source": bcs_scales["source"],
+            "statutory_welfare_breach": is_statutory_breach,
+            "alert_status": "CRITICAL: STATUTORY WELFARE BREACH (<3.0 BCS)" if is_statutory_breach else "COMPLIANT",
+            "governing_law": "NZ Animal Welfare (Dairy Cattle) Code of Welfare 2019 / Animal Welfare Act 1999",
+            "action_protocol": (
+                "MANDATORY REMEDIATION: Draft animal immediately into preferential feeding mob. Prohibited from transport to meat plant or saleyards."
+                if is_statutory_breach else
+                "Standard seasonal pasture allocation; routine monthly herd condition monitoring."
+            )
+        }
 
-    # Australasian Pasture Environmental & Nitrogen Compliance
-    est_pasture_dmi_kg = round(est_weight * 0.038, 1)
-    urinary_n_g = round(est_pasture_dmi_kg * 0.22 * 0.16 * 0.70 * 1000, 1)
-    ch4_g = round(est_pasture_dmi_kg * 21.6, 1)
-    is_high_nitrogen_risk = bool(urinary_n_g > 250)
+        # Australasian Pasture Environmental & Nitrogen Compliance
+        est_pasture_dmi_kg = round(est_weight * 0.038, 1)
+        urinary_n_g = round(est_pasture_dmi_kg * 0.22 * 0.16 * 0.70 * 1000, 1)
+        ch4_g = round(est_pasture_dmi_kg * 21.6, 1)
+        is_high_nitrogen_risk = bool(urinary_n_g > 250)
 
-    if is_statutory_breach:
-        sustainability_status = "Audit Review Pending (Welfare Compliance)"
-    elif is_high_nitrogen_risk:
-        sustainability_status = "Mitigation Required (High Nitrogen Leaching Risk)"
+        if is_statutory_breach:
+            sustainability_status = "Audit Review Pending (Welfare Compliance)"
+        elif is_high_nitrogen_risk:
+            sustainability_status = "Mitigation Required (High Nitrogen Leaching Risk)"
+        else:
+            sustainability_status = "Fonterra Co-operative Difference Tier 1 Eligible"
+
+        response["environmental_compliance"] = {
+            "daily_pasture_dmi_kg": est_pasture_dmi_kg,
+            "estimated_urinary_nitrogen_g_day": urinary_n_g,
+            "nitrogen_leaching_risk": "High" if is_high_nitrogen_risk else "Controlled (Compliant with Regional Freshwater Rules)",
+            "enteric_methane_ch4_g_day": ch4_g,
+            "processor_sustainability_status": sustainability_status
+        }
+
+        # Add dual pricing in NZD for Australasian catalog
+        if "suggested_products" in response:
+            for p in response["suggested_products"]:
+                p["price_nzd"] = round(p.get("price_inr", 0) * 0.019, 2)
+                p["currency_options"] = ["INR", "NZD"]
     else:
-        sustainability_status = "Fonterra Co-operative Difference Tier 1 Eligible"
-
-    response["environmental_compliance"] = {
-        "daily_pasture_dmi_kg": est_pasture_dmi_kg,
-        "estimated_urinary_nitrogen_g_day": urinary_n_g,
-        "nitrogen_leaching_risk": "High" if is_high_nitrogen_risk else "Controlled (Compliant with Regional Freshwater Rules)",
-        "enteric_methane_ch4_g_day": ch4_g,
-        "processor_sustainability_status": sustainability_status
-    }
-
-    # Add dual pricing in NZD for Australasian catalog
-    if "suggested_products" in response:
-        for p in response["suggested_products"]:
-            p["price_nzd"] = round(p.get("price_inr", 0) * 0.019, 2)
-            p["currency_options"] = ["INR", "NZD"]
+        response["analytics"] = None
+        response["welfare_compliance"] = None
+        response["environmental_compliance"] = None
 
     # Use resolved db_cattle_id for Supabase background tasks
     if supabase_client:
