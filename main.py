@@ -8,7 +8,7 @@ import threading
 from typing import Optional, List, Dict, Any, Union
 from fastapi import FastAPI, File, UploadFile, Form, Query, BackgroundTasks
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 import onnxruntime as ort
 from bcs_scale_mapping import convert_bcs_scales
 
@@ -228,7 +228,9 @@ COW_NMS_IOU_THRESHOLD = float(os.getenv("COW_NMS_IOU_THRESHOLD", "0.40"))
 COW_CONTAINMENT_THRESHOLD = float(os.getenv("COW_CONTAINMENT_THRESHOLD", "0.70"))
 COW_MIN_AREA_RATIO = float(os.getenv("COW_MIN_AREA_RATIO", "0.015"))
 DISEASE_CONF_THRESHOLD = float(os.getenv("DISEASE_CONF_THRESHOLD", "0.70"))
-FULL_BODY_FMD_CONF_THRESHOLD = float(os.getenv("FULL_BODY_FMD_CONF_THRESHOLD", "0.85"))
+FULL_BODY_DISEASE_CONF_THRESHOLD = float(
+    os.getenv("FULL_BODY_DISEASE_CONF_THRESHOLD", os.getenv("FULL_BODY_FMD_CONF_THRESHOLD", "0.85"))
+)
 
 
 def _box_iou_and_iomin(box_a: List[float], box_b: List[float]):
@@ -455,8 +457,9 @@ def evaluate_disease(
     scan_type_clean: str,
 ) -> Dict[str, Any]:
     """
-    Runs disease ONNX model with clinical confidence threshold (>=0.70, and >=0.85 for
-    distant full_body FMD) so low-confidence noise never triggers false FMD alerts.
+    Runs disease ONNX model with clinical confidence threshold (>=0.70 on close-up
+    muzzle_hoof_fmd scans, >=0.85 for FMD/LSD on distant full_body shots) so
+    low-confidence noise never triggers false alerts.
     """
     raw_out = np.asarray(
         disease_sess.run(
@@ -477,7 +480,7 @@ def evaluate_disease(
 
     if top != 0:
         is_full_body = scan_type_clean not in {"muzzle_hoof_fmd", "disease", "muzzle", "hoof"}
-        required_thr = FULL_BODY_FMD_CONF_THRESHOLD if (is_full_body and top == 1) else DISEASE_CONF_THRESHOLD
+        required_thr = FULL_BODY_DISEASE_CONF_THRESHOLD if is_full_body else DISEASE_CONF_THRESHOLD
         if top_conf >= required_thr:
             return {
                 "detected": True,
@@ -695,7 +698,39 @@ async def analyze_cattle(
     """
     start = time.time()
     contents = await file.read()
-    img = decode_image(contents)
+    filename_lower = (file.filename or "").strip().lower()
+    content_type_lower = (file.content_type or "").strip().lower()
+    header_bytes = contents[:32]
+    is_avif = (
+        filename_lower.endswith(".avif")
+        or content_type_lower == "image/avif"
+        or b"ftypavif" in header_bytes
+        or b"ftypavis" in header_bytes
+    )
+    if is_avif:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "invalid_image",
+                "valid_cattle_image": False,
+                "error_code": "UNSUPPORTED_IMAGE_FORMAT",
+                "message": "AVIF image format (.avif) is not supported. Please upload a JPG, JPEG, PNG, WEBP, or JFIF image.",
+                "latency_ms": round((time.time() - start) * 1000, 2),
+            },
+        )
+    try:
+        img = decode_image(contents)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "invalid_image",
+                "valid_cattle_image": False,
+                "error_code": "UNSUPPORTED_IMAGE_FORMAT",
+                "message": f"Unsupported or unreadable image format ({exc}). Supported formats: JPG, JPEG, PNG, WEBP, JFIF (AVIF is not supported).",
+                "latency_ms": round((time.time() - start) * 1000, 2),
+            },
+        )
     scan_type_clean = scan_type.strip().lower()
 
     # Format 15-digit NAIT / NLIS RFID tag
